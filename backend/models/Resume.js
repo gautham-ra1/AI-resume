@@ -1,4 +1,3 @@
-
 const mongoose = require("mongoose");
 
 const resumeSchema = new mongoose.Schema(
@@ -14,14 +13,22 @@ const resumeSchema = new mongoose.Schema(
       required: true
     },
 
-    filename: {
+    contentType: {
       type: String,
-      required: true
+      default: "application/pdf"
     },
 
-    path: {
-      type: String,
-      required: true
+    fileSize: {
+      type: Number,
+      default: 0
+    },
+
+    // Stored in MongoDB so uploads persist on ephemeral cloud hosts (Render/Railway).
+    // select: false keeps list queries (GET /api/resume/all) fast and lightweight.
+    fileData: {
+      type: Buffer,
+      required: true,
+      select: false
     },
 
     summary: {

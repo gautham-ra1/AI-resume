@@ -1,224 +1,201 @@
-
-const Resume = require("../models/Resume");
+const mongoose = require("mongoose");
 const pdf = require("pdf-parse");
-const fs = require("fs");
-const path = require("path");
-const { evaluateResume } = require("../services/geminiService");
-const { GoogleGenAI } = require("@google/genai");
+const Resume = require("../models/Resume");
+const { evaluateResume, generateResumeSummary } = require("../services/geminiService");
 
-// STUDENT: Upload Resume
-exports.uploadResume = async (req, res) => {
+const MAX_RESUME_TEXT_LENGTH = 18000;
+
+function isPdfBuffer(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 5) return false;
+  return buffer.subarray(0, 5).toString("ascii") === "%PDF-";
+}
+
+function sanitizeDownloadFilename(name) {
+  return String(name || "Resume.pdf").replace(/["\r\n\\]/g, "_");
+}
+
+async function extractResumeTextFromBuffer(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
+    const err = new Error("Resume PDF data is missing.");
+    err.statusCode = 404;
+    throw err;
+  }
+
+  const parsed = await pdf(buffer);
+  const text = (parsed.text || "").slice(0, MAX_RESUME_TEXT_LENGTH).trim();
+
+  if (!text) {
+    const err = new Error(
+      "Could not extract readable text from this PDF. Ensure it is not a scanned image."
+    );
+    err.statusCode = 400;
+    throw err;
+  }
+
+  return text;
+}
+
+function assertValidObjectId(id) {
+  if (!mongoose.isValidObjectId(id)) {
+    const err = new Error("Invalid resume ID.");
+    err.statusCode = 400;
+    throw err;
+  }
+}
+
+function stripFileData(resumeDoc) {
+  const obj = resumeDoc.toObject ? resumeDoc.toObject() : { ...resumeDoc };
+  delete obj.fileData;
+  return obj;
+}
+
+// STUDENT: Upload or Replace Resume (stored in MongoDB, no local disk required)
+exports.uploadResume = async (req, res, next) => {
   try {
-    if (!req.file) {
-      return res.status(400).json({
-        message: "Please select a PDF resume."
-      });
+    if (!req.file || !req.file.buffer) {
+      return res.status(400).json({ message: "Please select a PDF resume." });
     }
+
+    if (!isPdfBuffer(req.file.buffer)) {
+      return res.status(400).json({ message: "Uploaded file is not a valid PDF document." });
+    }
+
+    const existingResumes = await Resume.find({ user: req.user.id }).select("_id");
 
     const resume = await Resume.create({
       user: req.user.id,
       originalName: req.file.originalname,
-      filename: req.file.filename,
-      path: req.file.path
+      contentType: req.file.mimetype || "application/pdf",
+      fileSize: req.file.size,
+      fileData: req.file.buffer
     });
 
-    res.status(201).json({
-      message: "Resume uploaded successfully",
-      resume
+    if (existingResumes.length > 0) {
+      const oldIds = existingResumes.map((r) => r._id);
+      await Resume.deleteMany({ _id: { $in: oldIds } });
+    }
+
+    return res.status(201).json({
+      message: "Resume uploaded successfully.",
+      resume: stripFileData(resume)
     });
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    return next(error);
   }
 };
-
 
 // STUDENT: Get Only Own Resume
-exports.getMyResume = async (req, res) => {
+exports.getMyResume = async (req, res, next) => {
   try {
-    const resume = await Resume.findOne({
-      user: req.user.id
-    }).sort({ uploadedAt: -1 });
-
-    res.json({ resume });
+    const resume = await Resume.findOne({ user: req.user.id }).sort({ uploadedAt: -1 });
+    return res.json({ resume });
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    return next(error);
   }
 };
 
-
 // ADMIN: Get All Resumes
-exports.getAllResumes = async (req, res) => {
+exports.getAllResumes = async (req, res, next) => {
   try {
     const resumes = await Resume.find()
       .populate("user", "name email usn")
       .sort({ uploadedAt: -1 });
 
-    res.json({ resumes });
+    return res.json({ resumes });
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    return next(error);
   }
 };
 
-
-// DOWNLOAD RESUME
-exports.downloadResume = async (req, res) => {
+// DOWNLOAD RESUME (Owner or Admin)
+exports.downloadResume = async (req, res, next) => {
   try {
-    const resume = await Resume.findById(req.params.id);
+    assertValidObjectId(req.params.id);
 
+    const resume = await Resume.findById(req.params.id).select("+fileData");
     if (!resume) {
-      return res.status(404).json({
-        message: "Resume not found"
-      });
+      return res.status(404).json({ message: "Resume not found." });
     }
 
-    if (
-      req.user.role !== "admin" &&
-      String(resume.user) !== req.user.id
-    ) {
-      return res.status(403).json({
-        message: "Access denied"
-      });
+    if (req.user.role !== "admin" && String(resume.user) !== req.user.id) {
+      return res.status(403).json({ message: "Access denied." });
     }
 
-    const fullPath = path.resolve(resume.path);
-
-    if (!fs.existsSync(fullPath)) {
-      return res.status(404).json({
-        message: "Resume file not found"
-      });
+    if (!resume.fileData || resume.fileData.length === 0) {
+      return res.status(404).json({ message: "Resume file data not found." });
     }
 
-    res.download(fullPath, resume.originalName);
+    const safeName = sanitizeDownloadFilename(resume.originalName);
+    res.setHeader("Content-Type", resume.contentType || "application/pdf");
+    res.setHeader("Content-Disposition", `attachment; filename="${safeName}"`);
+    return res.send(resume.fileData);
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    return next(error);
   }
 };
 
+// DELETE RESUME (Owner or Admin)
+exports.deleteResume = async (req, res, next) => {
+  try {
+    assertValidObjectId(req.params.id);
+
+    const resume = await Resume.findById(req.params.id);
+    if (!resume) {
+      return res.status(404).json({ message: "Resume not found." });
+    }
+
+    if (req.user.role !== "admin" && String(resume.user) !== req.user.id) {
+      return res.status(403).json({ message: "Access denied." });
+    }
+
+    await Resume.deleteOne({ _id: resume._id });
+    return res.json({ message: "Resume deleted successfully." });
+  } catch (error) {
+    return next(error);
+  }
+};
 
 // ADMIN: Generate Gemini Summary
-exports.generateSummary = async (req, res) => {
+exports.generateSummary = async (req, res, next) => {
   try {
-    const resume = await Resume.findById(req.params.id);
+    assertValidObjectId(req.params.id);
 
+    const resume = await Resume.findById(req.params.id).select("+fileData");
     if (!resume) {
-      return res.status(404).json({
-        message: "Resume not found"
-      });
+      return res.status(404).json({ message: "Resume not found." });
     }
 
-    const fullPath = path.resolve(resume.path);
+    const resumeText = await extractResumeTextFromBuffer(resume.fileData);
+    const summary = await generateResumeSummary(resumeText);
 
-    if (!fs.existsSync(fullPath)) {
-      return res.status(404).json({
-        message: "Resume PDF missing"
-      });
-    }
-
-    if (!process.env.GEMINI_API_KEY) {
-      return res.status(500).json({
-        message: "GEMINI_API_KEY is missing"
-      });
-    }
-
-    const parsed = await pdf(fs.readFileSync(fullPath));
-    const resumeText = (parsed.text || "").slice(0, 18000);
-
-    if (!resumeText.trim()) {
-      return res.status(400).json({
-        message: "Could not extract text from PDF"
-      });
-    }
-
-    const ai = new GoogleGenAI({
-      apiKey: process.env.GEMINI_API_KEY
-    });
-
-    const result = await ai.models.generateContent({
-      model: process.env.GEMINI_MODEL || "gemini-2.5-flash",
-      contents: `
-        Prepare a professional resume summary.
-        Include candidate overview, skills, education,
-        experience, projects, strengths and improvements.
-
-        Use only the provided resume information.
-
-        RESUME:
-        ${resumeText}
-      `
-    });
-
-    resume.summary = result.text || "";
+    resume.summary = summary;
     await resume.save();
 
-    res.json({
-      message: "AI summary generated successfully",
+    return res.json({
+      message: "AI summary generated successfully.",
       summary: resume.summary
     });
   } catch (error) {
-    console.error("Summary Error:", error);
-    res.status(500).json({
-      message: error.message
-    });
+    return next(error);
   }
 };
 
-
 // STUDENT: Gemini AI Resume Evaluation
-exports.evaluateMyResume = async (req, res) => {
+exports.evaluateMyResume = async (req, res, next) => {
   try {
+    assertValidObjectId(req.params.id);
+
     const resume = await Resume.findOne({
       _id: req.params.id,
       user: req.user.id
-    });
+    }).select("+fileData");
 
     if (!resume) {
-      return res.status(404).json({
-        message: "Your resume was not found"
-      });
+      return res.status(404).json({ message: "Your resume was not found." });
     }
 
-    const fullPath = path.resolve(resume.path);
-
-    if (!fs.existsSync(fullPath)) {
-      return res.status(404).json({
-        message: "Resume PDF missing"
-      });
-    }
-
-    const parsed = await pdf(fs.readFileSync(fullPath));
-    const resumeText = (parsed.text || "").slice(0, 18000);
-
-    if (!resumeText.trim()) {
-      return res.status(400).json({
-        message: "Could not extract text from PDF"
-      });
-    }
-
+    const resumeText = await extractResumeTextFromBuffer(resume.fileData);
     const evaluation = await evaluateResume(resumeText);
-
-    const ratingFields = [
-      "overallRating",
-      "technicalSkillsRating",
-      "educationRating",
-      "projectsRating",
-      "experienceRating",
-      "presentationRating"
-    ];
-
-    for (const field of ratingFields) {
-      const value = evaluation[field];
-
-      if (
-        typeof value !== "number" ||
-        !Number.isFinite(value) ||
-        value < 0 ||
-        value > 100
-      ) {
-        return res.status(502).json({
-          message: `Invalid AI evaluation value: ${field}`
-        });
-      }
-    }
 
     resume.overallRating = evaluation.overallRating;
     resume.grade = evaluation.grade;
@@ -238,15 +215,12 @@ exports.evaluateMyResume = async (req, res) => {
 
     await resume.save();
 
-    res.json({
+    return res.json({
       message: "Gemini AI Resume Evaluation completed!",
-      evaluation
+      evaluation,
+      resume: stripFileData(resume)
     });
   } catch (error) {
-    console.error("Resume Evaluation Error:", error);
-
-    res.status(500).json({
-      message: error.message || "Resume evaluation failed"
-    });
+    return next(error);
   }
 };

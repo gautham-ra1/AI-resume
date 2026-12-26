@@ -1,61 +1,47 @@
-
 const express = require("express");
-const router = express.Router();
-
 const multer = require("multer");
 const path = require("path");
-const fs = require("fs");
 
-const {
-  protect,
-  adminOnly
-} = require("../middleware/authMiddleware");
-
+const { protect, adminOnly, studentOnly } = require("../middleware/authMiddleware");
 const {
   uploadResume,
   getMyResume,
   getAllResumes,
   downloadResume,
+  deleteResume,
   generateSummary,
   evaluateMyResume
 } = require("../controllers/resumeController");
 
-const uploadDir = path.join(__dirname, "..", "uploads");
+const router = express.Router();
 
-if (!fs.existsSync(uploadDir)) {
-  fs.mkdirSync(uploadDir, { recursive: true });
-}
-
-const storage = multer.diskStorage({
-  destination: (req, file, cb) => {
-    cb(null, uploadDir);
-  },
-  filename: (req, file, cb) => {
-    const safeName = file.originalname.replace(/[^a-zA-Z0-9._-]/g, "_");
-    cb(null, Date.now() + "-" + safeName);
-  }
-});
-
+// Use memoryStorage so uploads work reliably on stateless/ephemeral hosts (Render, Railway)
 const upload = multer({
-  storage,
+  storage: multer.memoryStorage(),
   limits: { fileSize: 5 * 1024 * 1024 },
   fileFilter: (req, file, cb) => {
-    if (file.mimetype === "application/pdf") {
+    const ext = path.extname(file.originalname || "").toLowerCase();
+    if (file.mimetype === "application/pdf" && ext === ".pdf") {
       cb(null, true);
     } else {
-      cb(new Error("Only PDF files are allowed"));
+      const err = new Error("Only PDF files are allowed.");
+      err.statusCode = 400;
+      cb(err);
     }
   }
 });
 
 // Student routes
-router.post("/upload", protect, upload.single("resume"), uploadResume);
-router.get("/my", protect, getMyResume);
-router.post("/evaluate/:id", protect, evaluateMyResume);
+router.post("/upload", protect, studentOnly, upload.single("resume"), uploadResume);
+router.get("/my", protect, studentOnly, getMyResume);
+router.post("/evaluate/:id", protect, studentOnly, evaluateMyResume);
+
+// Shared authenticated routes (owner or admin enforced in controller)
+router.get("/download/:id", protect, downloadResume);
+router.delete("/:id", protect, deleteResume);
 
 // Admin routes
 router.get("/all", protect, adminOnly, getAllResumes);
-router.get("/download/:id", protect, downloadResume);
 router.post("/summary/:id", protect, adminOnly, generateSummary);
 
 module.exports = router;
